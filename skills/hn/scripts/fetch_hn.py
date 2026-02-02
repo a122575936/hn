@@ -2,6 +2,7 @@
 """
 Fetch Hacker News front page stories via SOCKS5 proxy.
 Extracts titles, links, points, and comment counts.
+Also supports fetching item details (comments).
 """
 
 import sys
@@ -90,6 +91,178 @@ def fetch_hn_front_page():
         raise ImportError("Either requests or pysocks+urllib required")
 
 
+def fetch_hn_item_page(item_id):
+    """Fetch a Hacker News item page by ID."""
+    item_url = f"{HN_URL}item?id={item_id}"
+
+    if SKIP_PROXY:
+        print("Skipping proxy (HNSKIPPROXY set)", file=sys.stderr)
+        if HAS_REQUESTS:
+            response = requests.get(item_url, headers={"User-Agent": "Mozilla/5.0 (compatible; HNFetcher/1.0)"}, timeout=15)
+            response.raise_for_status()
+            return response.text
+        else:
+            raise ImportError("requests library required for non-proxy mode")
+
+    if HAS_REQUESTS:
+        proxies = {
+            "http": f"socks5h://{PROXY_HOST}:{PROXY_PORT}",
+            "https": f"socks5h://{PROXY_HOST}:{PROXY_PORT}",
+        }
+        headers = {"User-Agent": "Mozilla/5.0 (compatible; HNFetcher/1.0)"}
+        response = requests.get(item_url, proxies=proxies, headers=headers, timeout=15)
+        response.raise_for_status()
+        return response.text
+    elif HAS_URLOPEN:
+        socks.set_default_proxy(socks.SOCKS5, PROXY_HOST, PROXY_PORT)
+        socket.socket = socks.socksocket
+        headers = {"User-Agent": "Mozilla/5.0 (compatible; HNFetcher/1.0)"}
+        req = Request(item_url, headers=headers)
+        with urlopen(req, timeout=15) as response:
+            return response.read().decode("utf-8")
+    else:
+        raise ImportError("Either requests or pysocks+urllib required")
+
+
+def parse_hn_item_detail(html):
+    """Parse Hacker News item page to extract details and comments."""
+    soup = BeautifulSoup(html, "html.parser")
+
+    # Find the main item row
+    item_row = soup.select_one("tr.athing")
+
+    if not item_row:
+        return None
+
+    # Extract title and link
+    title_span = item_row.select_one("span.titleline")
+    title = ""
+    url = ""
+
+    if title_span:
+        title_link = title_span.select_one("a")
+        if title_link:
+            title = title_link.get_text(strip=True)
+            url = title_link.get("href", "")
+            if url.startswith("item?"):
+                url = urljoin(HN_URL, url)
+
+    # Extract subtext points and comments count
+    if item_row.next_sibling and item_row.next_sibling.name == "tr":
+        subtext = item_row.next_sibling.select_one("td.subtext")
+        points = 0
+        user = ""
+        time = ""
+        comments_count = 0
+
+        if subtext:
+            score_span = subtext.select_one("span.score")
+            if score_span:
+                try:
+                    points = int(score_span.get_text().split()[0])
+                except (ValueError, IndexError):
+                    pass
+
+            links = subtext.select("a")
+            for link in links:
+                href = link.get("href", "")
+                text = link.get_text(strip=True)
+
+                if "user" in href:
+                    user = text
+                elif "ago" in text:
+                    time = text
+                elif "comment" in text.lower():
+                    try:
+                        comments_count = int(text.split()[0])
+                    except (ValueError, IndexError):
+                        pass
+
+    # Extract comments
+    comments = []
+    comment_rows = soup.select("tr.athing.comtr")
+
+    for comment_row in comment_rows:
+        comment_ind = comment_row.select_one("td.ind")
+        if comment_ind:
+            indent_level = len(comment_ind.get("indent", "").replace("indent", "").strip().split()) if comment_ind.get("indent") else 0
+        else:
+            indent_level = 0
+
+        comment_text = comment_row.select_one("div.comment")
+        if comment_text:
+            # Clean up HTML entities and extra whitespace
+            text = comment_text.get_text(separator=" ", strip=True)
+            text = " ".join(text.split())  # Normalize whitespace
+
+            # Get comment author and time (in the same row, before the comment text)
+            subtext = comment_row.select_one("td.subtext")
+            if subtext:
+                author_links = subtext.select("a.hnuser")
+                author = author_links[0].get_text(strip=True) if author_links else ""
+                time_links = subtext.select("a")
+                comment_time = ""
+                for link in time_links:
+                    link_text = link.get_text(strip=True)
+                    if "ago" in link_text:
+                        comment_time = link_text
+                        break
+            else:
+                author = ""
+                comment_time = ""
+
+            comments.append({
+                "author": author,
+                "time": comment_time,
+                "text": text,
+                "indent": indent_level
+            })
+
+    return {
+        "title": title,
+        "url": url if not url.startswith("https://news.ycombinator.com/item") else "",
+        "points": points,
+        "user": user,
+        "time": time,
+        "comments_count": comments_count,
+        "comments": comments
+    }
+
+
+def get_hn_item_detail(item_id):
+    """Fetch and parse HN item detail."""
+    html = fetch_hn_item_page(item_id)
+    return parse_hn_item_detail(html)
+
+
+def format_item_detail(item):
+    """Format item detail for display."""
+    if not item:
+        return "Unable to fetch item details."
+
+    output = []
+    output.append(f"标题: {item['title']}")
+    output.append(f"链接: {item['url'] if item['url'] else '(无外链)'}")
+    output.append(f"👍 {item['points']} points | 💬 {item['comments_count']} comments")
+    output.append(f"作者: {item['user']}")
+    output.append(f"时间: {item['time']}")
+    output.append("")
+
+    if item['comments']:
+        output.append("--- 评论 ---")
+
+        for comment in item['comments']:
+            indent = "  " * comment['indent']
+            if comment['author']:
+                output.append(f"{indent}{comment['author']} ({comment['time']}):")
+            output.append(f"{indent}{comment['text']}")
+            output.append("")
+    else:
+        output.append("(暂无评论)")
+
+    return "\n".join(output)
+
+
 def parse_hn_stories(html):
     """Parse Hacker News HTML to extract stories."""
     soup = BeautifulSoup(html, "html.parser")
@@ -153,6 +326,7 @@ def parse_hn_stories(html):
                                     break
 
                         stories.append({
+                            "id": row_id,
                             "title": title,
                             "url": url,
                             "points": points,
@@ -183,7 +357,7 @@ def format_stories(stories, limit=30):
 
     output = []
     for i, story in enumerate(sorted_stories, 1):
-        output.append(f"{i}. [{story['points']} pts, {story['comments']} comments]")
+        output.append(f"{i}. [{story['points']} pts, {story['comments']} comments] (ID: {story['id']})")
         output.append(f"   {story['title']}")
         output.append(f"   {story['url']}")
         output.append("")
@@ -192,17 +366,36 @@ def format_stories(stories, limit=30):
 
 
 if __name__ == "__main__":
-    html = fetch_hn_front_page()
-    stories = parse_hn_stories(html)
-
     # Parse arguments
+    item_id = None
     limit = 30
 
     for arg in sys.argv[1:]:
-        if arg.startswith("--limit="):
+        if arg.startswith("--item="):
+            item_id = arg.split("=")[1]
+        elif arg.startswith("--limit="):
             try:
                 limit = int(arg.split("=")[1])
             except ValueError:
                 pass
+        elif arg == "--help" or arg == "-h":
+            print("Hacker News Fetcher")
+            print("")
+            print("Usage:")
+            print("  python3 fetch_hn.py [--limit=N]       - Fetch front page stories")
+            print("  python3 fetch_hn.py --item=ID         - Fetch item details")
+            print("")
+            print("Options:")
+            print("  --item=ID    Fetch specific item by ID")
+            print("  --limit=N    Limit number of stories (default: 30)")
+            print("  --help, -h   Show this help")
+            sys.exit(0)
 
-    print(format_stories(stories, limit=limit))
+    # Fetch item details or front page
+    if item_id:
+        detail = get_hn_item_detail(item_id)
+        print(format_item_detail(detail))
+    else:
+        html = fetch_hn_front_page()
+        stories = parse_hn_stories(html)
+        print(format_stories(stories, limit=limit))
